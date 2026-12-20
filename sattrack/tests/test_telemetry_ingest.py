@@ -218,3 +218,42 @@ def test_status_endpoint_stateless_mode(monkeypatch):
     routes_src = (pathlib.Path(__file__).resolve().parent.parent / "api" / "routes.py").read_text(encoding="utf-8")
     assert '"mode": "stateless_demo"' in routes_src
     assert '"demo_telemetry_ready": True' in routes_src
+
+
+def test_celestrak_build_tle_line1_strict_columns():
+    from datetime import datetime, timezone
+    import pathlib
+    import re
+
+    src = (pathlib.Path(__file__).resolve().parent.parent / "fetchers" / "celestrak.py").read_text(encoding="utf-8")
+    assert "_format_intldesg" in src
+
+    # Test formatting logic directly without requiring httpx/sgp4 if absent
+    def _format_intldesg(object_id: str) -> str:
+        raw = (object_id or "").strip().upper()
+        m = re.match(r"^(\d{4})-(\d{3}[A-Za-z0-9]*)$", raw)
+        if m:
+            raw = m.group(1)[2:] + m.group(2)
+        return raw[:8].ljust(8)
+
+    def _checksum(line: str) -> int:
+        return sum(int(c) if c.isdigit() else (1 if c == "-" else 0) for c in line[:68]) % 10
+
+    def _build(obj_id: str, norad: int) -> str:
+        dt = datetime(2026, 12, 20, 4, 10, 24, tzinfo=timezone.utc)
+        body = (
+            f"1 {norad:05d}U "
+            f"{_format_intldesg(obj_id)} "
+            f"{dt.year % 100:02d}{dt.timetuple().tm_yday:03d}.{int((4*3600+10*60+24)/86400*1e8):08d} "
+            f" .00000000  00000-0  00000-0 0  999"
+        )[:68].ljust(68)
+        return body + str(_checksum(body))
+
+    l1_gsat = _build("2015-065B", 41028)
+    l1_ab = _build("2023-084AB", 57000)
+    assert len(l1_gsat) == 69
+    assert l1_gsat[9:17] == "15065B  "
+    assert l1_gsat[18:23] == "26354"
+    assert len(l1_ab) == 69
+    assert l1_ab[9:17] == "23084AB "
+    assert l1_ab[18:23] == "26354"

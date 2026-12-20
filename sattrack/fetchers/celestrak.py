@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -116,8 +117,25 @@ def _format_bstar(bstar: float) -> str:
     if mantissa >= 100000:                         # handle rounding overflow
         mantissa //= 10
         exp += 1
+    if exp > 9:
+        exp = 9
+        mantissa = 99999
+    elif exp < -9:
+        return " 00000-0"
     exp_sign = "+" if exp >= 0 else "-"
     return f"{sign}{mantissa:05d}{exp_sign}{abs(exp)}"
+
+
+_INTLDESG_RE = re.compile(r"^(\d{4})-(\d{3}[A-Za-z0-9]*)$")
+
+
+def _format_intldesg(object_id: str) -> str:
+    """Format COSPAR ID (e.g. '2015-065B') into strict 8-char TLE columns 10-17."""
+    raw = (object_id or "").strip().upper()
+    m = _INTLDESG_RE.match(raw)
+    if m:
+        raw = m.group(1)[2:] + m.group(2)
+    return raw[:8].ljust(8)
 
 
 def _build_tle_line1(omm: dict, norad_id: int, epoch: datetime, bstar: float) -> str:
@@ -125,10 +143,11 @@ def _build_tle_line1(omm: dict, norad_id: int, epoch: datetime, bstar: float) ->
     year = epoch.year % 100
     day_of_year = epoch.timetuple().tm_yday
     day_frac = (epoch.hour * 3600 + epoch.minute * 60 + epoch.second) / 86400.0
+    intldesg = _format_intldesg(str(omm.get("OBJECT_ID", "")))
     # Build 68-char body; checksum appended below
     body = (
         f"1 {norad_id:05d}U "
-        f"{omm.get('OBJECT_ID', ''):8s} "
+        f"{intldesg} "
         f"{year:02d}{day_of_year:03d}.{int(day_frac * 100000000):08d} "
         f" .00000000  00000-0 {_format_bstar(bstar)} 0  999"
     )
