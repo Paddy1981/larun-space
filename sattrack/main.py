@@ -36,6 +36,10 @@ from api.routes_propagate import router as router_propagate
 from api.routes_passes import router as router_passes
 from api.routes_conjunctions import router as router_conjunctions
 from api.routes_ml import router as router_ml
+from api.routes_org import router as router_org
+from api.routes_billing import router as router_billing
+from api.routes_phase2 import router as router_phase2
+from api.routes_phase3 import router as router_phase3
 from scheduler import create_scheduler, run_initial_ingestion
 
 # ── OpenAPI tag metadata ───────────────────────────────────────────────────────
@@ -147,12 +151,14 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "https://sattrack.larun.space",
+        "https://sattrack.tinai.cloud",
         "https://larun.space",
         "http://localhost:3000",   # local dev
+        "http://localhost:5173",   # Vite v2 local dev
         "http://localhost:5500",   # local dev (Live Server)
         "http://127.0.0.1:5500",
     ],
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -161,6 +167,10 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 app.add_middleware(SlowAPIMiddleware)
 
 app.include_router(router_auth)
+app.include_router(router_org)
+app.include_router(router_billing)
+app.include_router(router_phase2)
+app.include_router(router_phase3)
 app.include_router(router)
 app.include_router(router_propagate, tags=["Propagation"])
 app.include_router(router_passes,    tags=["Passes"])
