@@ -273,6 +273,17 @@ def get_bulk_tles(request: Request, norad_ids: List[int] = Body(...)) -> dict[st
 @router.get("/v1/status", tags=["System"])
 def get_status() -> dict[str, Any]:
     """Return system health summary."""
+    if not os.getenv("DATABASE_URL"):
+        return {
+            "status": "ok",
+            "mode": "stateless_demo",
+            "database": "pending_vault",
+            "satellites_tracked": 0,
+            "tle_records_total": 0,
+            "weather_records_total": 0,
+            "demo_telemetry_ready": True,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
     try:
         db = _db()
 

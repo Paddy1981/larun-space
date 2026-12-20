@@ -15,8 +15,11 @@ import csv
 import io
 import json
 import math
+import os
 import re
-from datetime import datetime, timezone
+import socket
+import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -595,3 +598,398 @@ def delete_custom_satellite(
             )
             deleted = cur.rowcount
     return {"sat_id": sat_id, "deleted": deleted}
+
+
+# ── Public Stateless Live Mock Telemetry Demo Pipeline ────────────────────────
+
+DEMO_STATIONS: dict[str, dict[str, Any]] = {
+    "hassan": {"id": "hassan", "name": "Hassan MCF", "country": "IN", "lat": 13.00, "lon": 76.10},
+    "bengaluru": {"id": "bengaluru", "name": "Bengaluru ISTRAC", "country": "IN", "lat": 13.03, "lon": 77.51},
+    "delhi": {"id": "delhi", "name": "New Delhi", "country": "IN", "lat": 28.61, "lon": 77.21},
+    "mumbai": {"id": "mumbai", "name": "Mumbai", "country": "IN", "lat": 19.08, "lon": 72.88},
+    "doha": {"id": "doha", "name": "Doha Teleport", "country": "QA", "lat": 25.29, "lon": 51.53},
+}
+
+
+def _geodetic_to_ecef(lat_deg: float, lon_deg: float, alt_km: float) -> tuple[float, float, float]:
+    lat = math.radians(lat_deg)
+    lon = math.radians(lon_deg)
+    sin_lat = math.sin(lat)
+    cos_lat = math.cos(lat)
+    n = _WGS84_A / math.sqrt(1.0 - _WGS84_E2 * sin_lat * sin_lat)
+    x = (n + alt_km) * cos_lat * math.cos(lon)
+    y = (n + alt_km) * cos_lat * math.sin(lon)
+    z = (n * (1.0 - _WGS84_E2) + alt_km) * sin_lat
+    return x, y, z
+
+
+def compute_look_angles_and_rf(
+    sat_lat: float,
+    sat_lon: float,
+    sat_alt_km: float,
+    st_lat: float,
+    st_lon: float,
+    freq_mhz: float = 8210.0,
+) -> dict[str, Any]:
+    """Compute topocentric Azimuth, Elevation, Slant Range (km), and FSPL (dB)."""
+    sx, sy, sz = _geodetic_to_ecef(sat_lat, sat_lon, sat_alt_km)
+    gx, gy, gz = _geodetic_to_ecef(st_lat, st_lon, 0.0)
+    dx, dy, dz = sx - gx, sy - gy, sz - gz
+
+    lat = math.radians(st_lat)
+    lon = math.radians(st_lon)
+    sin_lat, cos_lat = math.sin(lat), math.cos(lat)
+    sin_lon, cos_lon = math.sin(lon), math.cos(lon)
+
+    # Topocentric SEZ (South, East, Zenith)
+    s = sin_lat * cos_lon * dx + sin_lat * sin_lon * dy - cos_lat * dz
+    e = -sin_lon * dx + cos_lon * dy
+    z = cos_lat * cos_lon * dx + cos_lat * sin_lon * dy + sin_lat * dz
+
+    slant_km = math.sqrt(s * s + e * e + z * z)
+    horiz = math.hypot(s, e)
+    el_deg = math.degrees(math.atan2(z, horiz))
+    az_deg = (math.degrees(math.atan2(e, -s)) + 360.0) % 360.0
+
+    # Free-space path loss: 20 log10(d_km) + 20 log10(f_MHz) + 32.44
+    safe_d = max(slant_km, 0.1)
+    safe_f = max(freq_mhz, 1.0)
+    fspl_db = 20.0 * math.log10(safe_d) + 20.0 * math.log10(safe_f) + 32.44
+
+    return {
+        "azimuth_deg": round(az_deg, 2),
+        "elevation_deg": round(el_deg, 2),
+        "slant_range_km": round(slant_km, 1),
+        "fspl_db": round(fspl_db, 2),
+        "visible": el_deg >= 5.0,
+    }
+
+
+def evaluate_telemetry_alerts(frame: dict[str, Any]) -> list[dict[str, str]]:
+    """Evaluate spacecraft housekeeping frame for operational warnings/critical alerts."""
+    alerts: list[dict[str, str]] = []
+    mode = str(frame.get("mode") or "NOMINAL").upper()
+    if mode == "SAFE":
+        alerts.append({
+            "severity": "critical",
+            "subsystem": "MODE",
+            "message": "Spacecraft entered SAFE mode — payload downlink halted pending ground recovery.",
+        })
+
+    eps = frame.get("eps") or {}
+    soc = _to_float(eps.get("battery_soc_pct"))
+    if soc is not None:
+        if soc < 40.0:
+            alerts.append({
+                "severity": "critical",
+                "subsystem": "EPS",
+                "message": f"Battery SoC critically low ({soc:.0f}% < 40%). Shed non-essential loads.",
+            })
+        elif soc < 75.0:
+            alerts.append({
+                "severity": "warning",
+                "subsystem": "EPS",
+                "message": f"Battery SoC below nominal floor ({soc:.0f}% < 75%).",
+            })
+
+    thermal = frame.get("thermal") or {}
+    rf_pa_c = _to_float(thermal.get("rf_pa_c"))
+    if rf_pa_c is not None:
+        if rf_pa_c > 55.0:
+            alerts.append({
+                "severity": "critical",
+                "subsystem": "THERMAL",
+                "message": f"RF power amplifier over-temp ({rf_pa_c:.1f} °C > 55 °C).",
+            })
+        elif rf_pa_c > 46.0:
+            alerts.append({
+                "severity": "warning",
+                "subsystem": "THERMAL",
+                "message": f"RF power amplifier elevated ({rf_pa_c:.1f} °C > 46 °C).",
+            })
+
+    adcs = frame.get("adcs") or {}
+    pt_err = _to_float(adcs.get("pointing_err_deg"))
+    if pt_err is not None:
+        if pt_err > 0.5:
+            alerts.append({
+                "severity": "critical",
+                "subsystem": "ADCS",
+                "message": f"Attitude pointing error exceeded ({pt_err:.2f}° > 0.50°).",
+            })
+        elif pt_err > 0.2:
+            alerts.append({
+                "severity": "warning",
+                "subsystem": "ADCS",
+                "message": f"Attitude jitter elevated ({pt_err:.2f}° > 0.20°).",
+            })
+
+    rf = frame.get("rf") or {}
+    cn_db = _to_float(rf.get("c_n_db"))
+    if cn_db is not None and cn_db < 8.0:
+        alerts.append({
+            "severity": "warning",
+            "subsystem": "RF",
+            "message": f"Downlink C/N degraded ({cn_db:.1f} dB < 8.0 dB). Check rain fade or pointing.",
+        })
+
+    return alerts
+
+
+def _resolve_demo_station(station_id: str | None) -> dict[str, Any]:
+    key = (station_id or "hassan").strip().lower()
+    return DEMO_STATIONS.get(key, DEMO_STATIONS["hassan"])
+
+
+def _build_mock_packet(sat_id: str, step_idx: int, ts_utc: datetime) -> dict[str, Any]:
+    sid = (sat_id or "BHARAT-EO-1").strip().upper()
+    iso_ts = ts_utc.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    # Smooth ping-pong phase across [0, 1] over 40 steps (80 seconds per sweep)
+    cycle = step_idx % 80
+    u = (cycle / 40.0) if cycle <= 40 else ((80 - cycle) / 40.0)
+
+    if sid == "GSAT-30-SIM":
+        lat = round(0.02 + math.sin(step_idx * 0.15) * 0.03, 4)
+        lon = round(83.00 + math.cos(step_idx * 0.12) * 0.04, 4)
+        alt_km = round(35786.0 + math.sin(step_idx * 0.1) * 1.8, 2)
+        cn = round(16.4 + math.sin(step_idx * 0.25) * 0.7, 2)
+        return {
+            "sat_id": "GSAT-30-SIM",
+            "name": "GSAT-30-SIM",
+            "timestamp": iso_ts,
+            "mode": "NOMINAL",
+            "position": {"lat": lat, "lon": lon, "alt_km": alt_km, "vel_km_s": 3.07},
+            "adcs": {
+                "roll_deg": round(math.sin(step_idx * 0.1) * 0.04, 3),
+                "pitch_deg": round(math.cos(step_idx * 0.12) * 0.03, 3),
+                "yaw_deg": round(math.sin(step_idx * 0.08) * 0.05, 3),
+                "pointing_err_deg": round(0.02 + abs(math.sin(step_idx * 0.2)) * 0.02, 3),
+            },
+            "rf": {
+                "freq_mhz": 12250.0,
+                "c_n_db": cn,
+                "rssi_dbm": round(-91.5 + (cn - 16.0) * 0.6, 1),
+                "modcod": "16APSK 3/4",
+            },
+            "eps": {
+                "battery_soc_pct": 94,
+                "bus_v": round(50.2 + math.sin(step_idx * 0.05) * 0.15, 2),
+                "solar_w": round(4280.0 + math.cos(step_idx * 0.1) * 35.0, 1),
+            },
+            "thermal": {
+                "battery_c": round(21.4 + math.sin(step_idx * 0.08) * 0.4, 1),
+                "rf_pa_c": round(41.8 + math.sin(step_idx * 0.15) * 1.1, 1),
+            },
+        }
+
+    if sid == "PIX-HYPER-1":
+        lat = round(11.2 + u * 16.8, 3)
+        lon = round(80.6 - u * 7.8, 3)
+        alt_km = round(540.0 + math.sin(step_idx * 0.3) * 1.6, 2)
+        cn = round(11.5 + math.sin(u * math.pi) * 4.6, 2)
+        soc = int(round(91 - u * 12))
+        return {
+            "sat_id": "PIX-HYPER-1",
+            "name": "PIX-HYPER-1",
+            "timestamp": iso_ts,
+            "mode": "PAYLOAD" if cn > 13.5 else "NOMINAL",
+            "position": {"lat": lat, "lon": lon, "alt_km": alt_km, "vel_km_s": 7.59},
+            "adcs": {
+                "roll_deg": round(math.sin(step_idx * 0.35) * 0.22, 2),
+                "pitch_deg": round(math.cos(step_idx * 0.28) * 0.16, 2),
+                "yaw_deg": round(math.sin(step_idx * 0.19) * 0.28, 2),
+                "pointing_err_deg": round(0.05 + abs(math.sin(step_idx * 0.4)) * 0.06, 3),
+            },
+            "rf": {
+                "freq_mhz": 8180.0,
+                "c_n_db": cn,
+                "rssi_dbm": round(-101.0 + cn * 0.36, 1),
+                "modcod": "8PSK 5/6" if cn > 15.0 else ("8PSK 3/4" if cn > 13.0 else "QPSK 3/4"),
+            },
+            "eps": {
+                "battery_soc_pct": soc,
+                "bus_v": round(27.5 + (soc / 100.0) * 0.9, 2),
+                "solar_w": round(130.0 + math.sin(u * math.pi) * 22.0, 1),
+            },
+            "thermal": {
+                "battery_c": round(17.8 + u * 2.1, 1),
+                "rf_pa_c": round(38.0 + u * 5.2, 1),
+            },
+        }
+
+    # Default: BHARAT-EO-1 (Sun-synchronous LEO EO over India)
+    lat = round(6.5 + u * 23.0, 3)
+    lon = round(74.6 + u * 6.8, 3)
+    alt_km = round(512.0 + math.sin(step_idx * 0.28) * 1.4, 2)
+    cn = round(11.8 + math.sin(u * math.pi) * 4.8, 2)
+    soc = int(round(93 - u * 11))
+    return {
+        "sat_id": "BHARAT-EO-1",
+        "name": "BHARAT-EO-1",
+        "timestamp": iso_ts,
+        "mode": "PAYLOAD" if cn > 13.8 else "NOMINAL",
+        "position": {"lat": lat, "lon": lon, "alt_km": alt_km, "vel_km_s": 7.61},
+        "adcs": {
+            "roll_deg": round(math.sin(step_idx * 0.32) * 0.2, 2),
+            "pitch_deg": round(math.cos(step_idx * 0.26) * 0.15, 2),
+            "yaw_deg": round(math.sin(step_idx * 0.18) * 0.25, 2),
+            "pointing_err_deg": round(0.04 + abs(math.sin(step_idx * 0.45)) * 0.05, 3),
+        },
+        "rf": {
+            "freq_mhz": 8210.0,
+            "c_n_db": cn,
+            "rssi_dbm": round(-101.5 + cn * 0.38, 1),
+            "modcod": "8PSK 5/6" if cn > 15.2 else ("8PSK 3/4" if cn > 13.2 else "QPSK 3/4"),
+        },
+        "eps": {
+            "battery_soc_pct": soc,
+            "bus_v": round(27.6 + (soc / 100.0) * 0.85, 2),
+            "solar_w": round(134.0 + math.sin(u * math.pi) * 18.0, 1),
+        },
+        "thermal": {
+            "battery_c": round(17.5 + u * 2.0, 1),
+            "rf_pa_c": round(38.2 + u * 5.0, 1),
+        },
+    }
+
+
+def generate_mock_spacecraft_state(sat_id: str, now_utc: datetime | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Deterministic UTC-synchronized mock spacecraft telemetry packet + 16-point track history."""
+    ts = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    # 2-second ticks so consecutive K8s replicas stay phase-locked
+    step_now = int(ts.timestamp() // 2)
+    raw_history = [
+        _build_mock_packet(sat_id, step_now - offset, ts - timedelta(seconds=offset * 2))
+        for offset in range(15, -1, -1)
+    ]
+    raw_packet = raw_history[-1]
+    parsed_history = parse_telemetry_payload(json.dumps(raw_history), "json")
+    return raw_packet, parsed_history
+
+
+def _propagate_tle_frame_for_demo(frame: dict[str, Any], now_utc: datetime) -> dict[str, Any]:
+    """Populate geodetic lat/lon/alt for TLE frames in demo mode using sgp4 if available."""
+    l1 = frame.get("tle_line1")
+    l2 = frame.get("tle_line2")
+    if frame.get("lat") is not None and frame.get("lon") is not None:
+        return frame
+    if not (l1 and l2):
+        return frame
+    try:
+        from sgp4.api import Satrec, jday  # type: ignore
+
+        sat = Satrec.twoline2rv(l1, l2)
+        sec_frac = now_utc.second + now_utc.microsecond / 1e6
+        jd, fr = jday(now_utc.year, now_utc.month, now_utc.day, now_utc.hour, now_utc.minute, sec_frac)
+        err, pos, vel = sat.sgp4(jd, fr)
+        if err == 0:
+            iso_ts = now_utc.isoformat().replace("+00:00", "Z")
+            geo = state_vector_to_geodetic(pos[0], pos[1], pos[2], vel[0], vel[1], vel[2], "TEME", iso_ts)
+            frame["lat"] = geo["lat"]
+            frame["lon"] = geo["lon"]
+            frame["alt_km"] = geo["alt_km"]
+            frame["vel_km_s"] = geo["vel_km_s"]
+    except Exception:
+        pass
+    return frame
+
+
+class DemoProcessRequest(BaseModel):
+    raw: str
+    format: Literal["auto", "json", "csv", "tle", "oem"] = "auto"
+    station: str = "hassan"
+
+
+@router.get("/demo/live")
+def get_demo_telemetry_live(
+    sat_id: str = Query(default="BHARAT-EO-1"),
+    station: str = Query(default="hassan"),
+) -> dict[str, Any]:
+    """Public stateless live mock telemetry endpoint driven by the real FastAPI processing pipeline."""
+    t0 = time.perf_counter()
+    now_utc = datetime.now(timezone.utc)
+    st = _resolve_demo_station(station)
+    raw_packet, track = generate_mock_spacecraft_state(sat_id, now_utc)
+    processed = track[-1]
+    freq_mhz = _to_float((processed.get("rf") or {}).get("freq_mhz")) or 8210.0
+    look_angles = compute_look_angles_and_rf(
+        processed["lat"] or 0.0,
+        processed["lon"] or 0.0,
+        processed["alt_km"] or 500.0,
+        st["lat"],
+        st["lon"],
+        freq_mhz,
+    )
+    alerts = evaluate_telemetry_alerts(processed)
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    return {
+        "sat_id": processed["sat_id"],
+        "station": st,
+        "format_detected": "json",
+        "frames_ingested": len(track),
+        "raw_packet": raw_packet,
+        "processed": processed,
+        "track": track,
+        "look_angles": look_angles,
+        "alerts": alerts,
+        "server_meta": {
+            "backend_pod": os.getenv("HOSTNAME") or socket.gethostname(),
+            "processing_ms": elapsed_ms,
+            "utc": now_utc.isoformat().replace("+00:00", "Z"),
+            "pipeline": "sattrack-api-v2",
+            "mode": "live_mock_backend",
+        },
+    }
+
+
+@router.post("/demo/process")
+def process_demo_telemetry(payload: DemoProcessRequest) -> dict[str, Any]:
+    """Public stateless endpoint validating and converting raw JSON/CSV/TLE/OEM into tracking output."""
+    t0 = time.perf_counter()
+    now_utc = datetime.now(timezone.utc)
+    st = _resolve_demo_station(payload.station)
+    try:
+        parsed = parse_telemetry_payload(payload.raw, payload.format)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    parsed = [_propagate_tle_frame_for_demo(f, now_utc) for f in parsed]
+    latest = parsed[-1]
+    if latest.get("lat") is None or latest.get("lon") is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Could not derive lat/lon from payload. Provide position, state_vector, OEM, or a valid TLE.",
+        )
+
+    freq_mhz = _to_float((latest.get("rf") or {}).get("freq_mhz")) or 8210.0
+    look_angles = compute_look_angles_and_rf(
+        latest["lat"],
+        latest["lon"],
+        latest.get("alt_km") or 500.0,
+        st["lat"],
+        st["lon"],
+        freq_mhz,
+    )
+    alerts = evaluate_telemetry_alerts(latest)
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    return {
+        "sat_id": latest["sat_id"],
+        "station": st,
+        "format_detected": latest["source_format"],
+        "frames_ingested": len(parsed),
+        "raw_packet": latest.get("raw_payload"),
+        "raw_echo": payload.raw,
+        "processed": latest,
+        "track": parsed[-60:],
+        "look_angles": look_angles,
+        "alerts": alerts,
+        "server_meta": {
+            "backend_pod": os.getenv("HOSTNAME") or socket.gethostname(),
+            "processing_ms": elapsed_ms,
+            "utc": now_utc.isoformat().replace("+00:00", "Z"),
+            "pipeline": "sattrack-api-v2",
+            "mode": "live_mock_backend",
+        },
+    }

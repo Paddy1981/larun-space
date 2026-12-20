@@ -140,5 +140,81 @@ def test_cors_allows_sattrack_india_origin():
     main_src = (pathlib.Path(__file__).resolve().parent.parent / "main.py").read_text(encoding="utf-8")
     assert '"https://sattrack-in.tinai.cloud"' in main_src
     assert '"https://sattrack-web.pages.dev"' in main_src
-    assert 'ENABLE_SCHEDULER' in main_src
-    assert 'router_telemetry' in main_src
+    assert "ENABLE_SCHEDULER" in main_src
+    assert "router_telemetry" in main_src
+    assert 'if not os.getenv("DATABASE_URL")' in main_src
+
+
+def test_compute_look_angles_overhead_zenith():
+    from api.routes_telemetry import compute_look_angles_and_rf
+
+    res = compute_look_angles_and_rf(13.0, 76.1, 512.0, 13.0, 76.1, 8210.0)
+    assert pytest.approx(res["elevation_deg"], abs=0.5) == 90.0
+    assert pytest.approx(res["slant_range_km"], abs=1.0) == 512.0
+    assert res["visible"] is True
+    assert res["fspl_db"] > 160.0
+
+
+def test_evaluate_telemetry_alerts_nominal_and_fault():
+    from api.routes_telemetry import evaluate_telemetry_alerts
+
+    nominal = {
+        "mode": "PAYLOAD",
+        "eps": {"battery_soc_pct": 88},
+        "thermal": {"rf_pa_c": 41.0},
+        "adcs": {"pointing_err_deg": 0.06},
+        "rf": {"c_n_db": 14.8},
+    }
+    assert evaluate_telemetry_alerts(nominal) == []
+
+    fault = {
+        "mode": "SAFE",
+        "eps": {"battery_soc_pct": 34},
+        "thermal": {"rf_pa_c": 57.4},
+        "adcs": {"pointing_err_deg": 0.62},
+        "rf": {"c_n_db": 6.5},
+    }
+    alerts = evaluate_telemetry_alerts(fault)
+    severities = {a["severity"] for a in alerts}
+    subsystems = {a["subsystem"] for a in alerts}
+    assert "critical" in severities
+    assert "warning" in severities
+    assert {"MODE", "EPS", "THERMAL", "ADCS", "RF"} <= subsystems
+
+
+def test_demo_live_and_process_endpoints():
+    from datetime import datetime, timezone
+    from api.routes_telemetry import (
+        DemoProcessRequest,
+        generate_mock_spacecraft_state,
+        get_demo_telemetry_live,
+        process_demo_telemetry,
+    )
+
+    now = datetime(2026, 12, 20, 10, 0, 0, tzinfo=timezone.utc)
+    for preset in ("BHARAT-EO-1", "PIX-HYPER-1", "GSAT-30-SIM"):
+        raw_pkt, history = generate_mock_spacecraft_state(preset, now)
+        assert raw_pkt["sat_id"] == preset
+        assert len(history) == 16
+
+    live = get_demo_telemetry_live(sat_id="BHARAT-EO-1", station="hassan")
+    assert live["sat_id"] == "BHARAT-EO-1"
+    assert live["station"]["id"] == "hassan"
+    assert live["server_meta"]["mode"] == "live_mock_backend"
+    assert len(live["track"]) == 16
+    assert "elevation_deg" in live["look_angles"]
+
+    csv_raw = """sat_id,name,timestamp,lat,lon,alt_km,vel_km_s,mode,battery_soc_pct,c_n_db,rf_pa_c,pointing_err_deg
+TEST-1,TEST-SAT,2026-12-20T10:00:00Z,13.0,76.1,512,7.61,SAFE,35,6.2,58.0,0.65"""
+    proc = process_demo_telemetry(DemoProcessRequest(raw=csv_raw, format="auto", station="hassan"))
+    assert proc["format_detected"] == "csv"
+    assert proc["frames_ingested"] == 1
+    assert any(a["severity"] == "critical" for a in proc["alerts"])
+
+
+def test_status_endpoint_stateless_mode(monkeypatch):
+    import pathlib
+
+    routes_src = (pathlib.Path(__file__).resolve().parent.parent / "api" / "routes.py").read_text(encoding="utf-8")
+    assert '"mode": "stateless_demo"' in routes_src
+    assert '"demo_telemetry_ready": True' in routes_src

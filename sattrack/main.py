@@ -532,6 +532,13 @@ def root():
 def on_startup():
     logger.info("SatTrack starting up...")
 
+    if not os.getenv("DATABASE_URL"):
+        logger.warning(
+            "DATABASE_URL is not configured — booting in stateless demo/compute mode. "
+            "Skipping scheduler and initial DB ingestion; authenticated tenant routes remain fail-closed."
+        )
+        return
+
     enable_scheduler = os.getenv("ENABLE_SCHEDULER", "true").strip().lower() in {"1", "true", "yes"}
     if not enable_scheduler:
         logger.info("Background scheduler disabled via ENABLE_SCHEDULER env var.")
