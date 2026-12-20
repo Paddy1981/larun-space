@@ -40,6 +40,7 @@ from api.routes_org import router as router_org
 from api.routes_billing import router as router_billing
 from api.routes_phase2 import router as router_phase2
 from api.routes_phase3 import router as router_phase3
+from api.routes_telemetry import router as router_telemetry
 from scheduler import create_scheduler, run_initial_ingestion
 
 # ── OpenAPI tag metadata ───────────────────────────────────────────────────────
@@ -147,17 +148,22 @@ https://sattrack-production.up.railway.app
     openapi_tags=TAGS_METADATA,
 )
 
+_default_origins = [
+    "https://sattrack.larun.space",
+    "https://sattrack.tinai.cloud",
+    "https://sattrack-in.tinai.cloud",
+    "https://sattrack-web.pages.dev",
+    "https://larun.space",
+    "http://localhost:3000",   # local dev
+    "http://localhost:5173",   # Vite v2 local dev
+    "http://localhost:5500",   # local dev (Live Server)
+    "http://127.0.0.1:5500",
+]
+_extra_origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://sattrack.larun.space",
-        "https://sattrack.tinai.cloud",
-        "https://larun.space",
-        "http://localhost:3000",   # local dev
-        "http://localhost:5173",   # Vite v2 local dev
-        "http://localhost:5500",   # local dev (Live Server)
-        "http://127.0.0.1:5500",
-    ],
+    allow_origins=list(dict.fromkeys([*_default_origins, *_extra_origins])),
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
@@ -171,6 +177,7 @@ app.include_router(router_org)
 app.include_router(router_billing)
 app.include_router(router_phase2)
 app.include_router(router_phase3)
+app.include_router(router_telemetry)
 app.include_router(router)
 app.include_router(router_propagate, tags=["Propagation"])
 app.include_router(router_passes,    tags=["Passes"])
@@ -524,6 +531,11 @@ def root():
 @app.on_event("startup")
 def on_startup():
     logger.info("SatTrack starting up...")
+
+    enable_scheduler = os.getenv("ENABLE_SCHEDULER", "true").strip().lower() in {"1", "true", "yes"}
+    if not enable_scheduler:
+        logger.info("Background scheduler disabled via ENABLE_SCHEDULER env var.")
+        return
 
     # Start the recurring scheduler
     scheduler = create_scheduler()
