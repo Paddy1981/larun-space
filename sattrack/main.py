@@ -41,6 +41,8 @@ from api.routes_billing import router as router_billing
 from api.routes_phase2 import router as router_phase2
 from api.routes_phase3 import router as router_phase3
 from api.routes_telemetry import router as router_telemetry
+from api.routes_verify import router as router_verify
+from api.routes_flight_dynamics import router as router_flight_dynamics
 from scheduler import create_scheduler, run_initial_ingestion
 
 # ── OpenAPI tag metadata ───────────────────────────────────────────────────────
@@ -96,6 +98,14 @@ TAGS_METADATA = [
             "Machine-learning derived analytics: detected **maneuver events**, "
             "orbital **decay / reentry predictions**, and orbital density maps."
         ),
+    },
+    {
+        "name": "Verification",
+        "description": "Independent high-precision math verification (SymPy/mpmath 50-digit sovereign, optional Wolfram Cloud) and MATLAB/Wolfram script export.",
+    },
+    {
+        "name": "Flight Dynamics",
+        "description": "Numerical orbit propagation (Orekit DP853 / SciPy DOP853) with live NOAA Kp/F10.7 drag, B-plane covariance ellipses, and CAM delta-v planning.",
     },
     {
         "name": "Auth",
@@ -178,6 +188,8 @@ app.include_router(router_billing)
 app.include_router(router_phase2)
 app.include_router(router_phase3)
 app.include_router(router_telemetry)
+app.include_router(router_verify)
+app.include_router(router_flight_dynamics)
 app.include_router(router)
 app.include_router(router_propagate, tags=["Propagation"])
 app.include_router(router_passes,    tags=["Passes"])

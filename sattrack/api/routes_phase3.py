@@ -261,7 +261,7 @@ def upsert_integration_config(
     payload: IntegrationConfigUpsert,
     ctx: TenantContext = Depends(require_role({"admin"})),
 ) -> dict:
-    allowed = ("dataminer", "servicenow", "kestra", "webhook", "slack", "teams")
+    allowed = ("dataminer", "servicenow", "kestra", "webhook", "slack", "teams", "matlab_mps", "wolfram_cloud")
     if provider not in allowed:
         raise HTTPException(status_code=400, detail=f"Unsupported provider '{provider}'")
     try:
@@ -350,6 +350,14 @@ async def bff_kestra_trigger(
     ctx: TenantContext = Depends(require_role({"admin", "fleet_ops", "content_protection"})),
 ) -> dict:
     return await _dispatch_bff("kestra", "/executions", req.payload, ctx)
+
+
+@router.post("/integrations/bff/matlab-mps/evaluate")
+async def bff_matlab_mps_evaluate(
+    req: BffDispatchRequest,
+    ctx: TenantContext = Depends(require_role({"admin", "fleet_ops", "management"})),
+) -> dict:
+    return await _dispatch_bff("matlab_mps", "/sattrack/evaluate", req.payload, ctx)
 
 
 # ── Guard Module ──────────────────────────────────────────────────────────────

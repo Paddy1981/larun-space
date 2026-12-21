@@ -270,9 +270,20 @@ def get_bulk_tles(request: Request, norad_ids: List[int] = Body(...)) -> dict[st
 # /v1/status
 # ─────────────────────────────────────────────
 
+import time as _time
+
+_STATUS_CACHE: dict[str, Any] = {"ts": 0.0, "payload": None}
+
+
+@router.get("/healthz", tags=["System"])
+def healthz() -> dict[str, str]:
+    """Instant liveness probe with zero DB queries."""
+    return {"status": "ok"}
+
+
 @router.get("/v1/status", tags=["System"])
 def get_status() -> dict[str, Any]:
-    """Return system health summary."""
+    """Return system health summary (30s in-process cache to keep probes fast)."""
     if not os.getenv("DATABASE_URL"):
         return {
             "status": "ok",
@@ -284,6 +295,9 @@ def get_status() -> dict[str, Any]:
             "demo_telemetry_ready": True,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
+    now_ts = _time.monotonic()
+    if _STATUS_CACHE["payload"] is not None and (now_ts - _STATUS_CACHE["ts"]) < 30.0:
+        return _STATUS_CACHE["payload"]
     try:
         db = _db()
 
@@ -305,13 +319,16 @@ def get_status() -> dict[str, Any]:
         if recent_statuses and all(s == "error" for s in recent_statuses[:5]):
             overall = "degraded"
 
-        return {
+        result_payload = {
             "status": overall,
             "satellites_tracked": sat_count.count or 0,
             "tle_records_total": tle_count.count or 0,
             "weather_records_total": weather_count.count or 0,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
+        _STATUS_CACHE["ts"] = now_ts
+        _STATUS_CACHE["payload"] = result_payload
+        return result_payload
     except Exception as exc:
         logger.error("get_status: %s", exc)
         raise HTTPException(status_code=500, detail="Internal server error")
