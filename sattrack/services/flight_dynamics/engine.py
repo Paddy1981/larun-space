@@ -42,11 +42,11 @@ _JVM_STARTED = False
 try:
     import jpype
     import orekit_jpype
-    from orekit_jpype.pyhelpers import setup_orekit_data
 
     if not jpype.isJVMStarted():
         orekit_jpype.initVM()
     _JVM_STARTED = bool(jpype.isJVMStarted())
+    from orekit_jpype.pyhelpers import setup_orekit_data
     try:
         setup_orekit_data()
     except Exception as exc:
